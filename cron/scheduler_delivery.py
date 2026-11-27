@@ -1453,7 +1453,7 @@ def _seed_live_delivery_sessions(t: _TargetDelivery, delivered_message_id) -> No
 
 def _deliver_via_live_adapter(
     t: _TargetDelivery, cleaned_text: str, media_files: list, *, target_errors: list,
-    delivery_errors: list, unverified_targets: list,
+    delivery_errors: list, unverified_targets: list, dropped_media: list = (),
 ) -> bool:
     """Deliver one target via the live gateway adapter; True once delivered. ``target_errors`` =
     this lane's soft failures (surfaced only if standalone also fails); ``delivery_errors`` =
@@ -1490,6 +1490,9 @@ def _deliver_via_live_adapter(
                 t, topic_name, media_metadata, delivery_errors, len(media_files), refresh=False) or bool(text_to_send)
         if adapter_ok and not timed_out and media_files:
             _live_send_media(t, media_metadata, media_files, delivery_errors, unverified_targets, topic_name)
+        if adapter_ok and not timed_out and dropped_media:
+            # Already counted in run status (policy_drop_errors); here only the chat notice.
+            _notify_media_failures(t.runtime_adapter, t.chat_id, list(dropped_media), media_metadata, t.loop, [])
         elif timed_out and media_files:
             _note_target_error(job, f"{len(media_files)} media attachment(s) not delivered to {t.where} "
                                "(live adapter confirmation timed out)", delivery_errors)
@@ -1791,7 +1794,11 @@ def _deliver_result(
     # failing curl with an API key, summarised a config file) sent it verbatim to the chat.
     cleaned_delivery_content = _redact_cron_payload(cleaned_delivery_content, "delivery content")
     requested_media = len(media_files)
+    requested_paths = [str(p) for p, _ in media_files]
     media_files = BasePlatformAdapter.filter_media_delivery_paths(media_files)
+    # The raw paths the filter dropped: the live lane tells the chat, as the gateway reply path does.
+    _kept = {p for p, _ in media_files}
+    dropped_media = [p for p in requested_paths if BasePlatformAdapter.validate_media_delivery_path(p) not in _kept]
     # Policy-dropped attachments will never be sent on ANY lane — record them in run status.
     _policy_dropped = requested_media - len(media_files)
     policy_drop_errors = [
@@ -1873,7 +1880,7 @@ def _deliver_result(
         delivered = t.live_adapter_ready and _deliver_via_live_adapter(
             t, cleaned_delivery_content, media_files,
             target_errors=target_errors, delivery_errors=delivery_errors,
-            unverified_targets=unverified_targets,
+            unverified_targets=unverified_targets, dropped_media=dropped_media,
         )
         reached += bool(delivered or _deliver_standalone(t, cleaned_delivery_content, media_files, target_errors, delivery_errors))
 
@@ -1894,7 +1901,7 @@ from cron import scheduler as _sched
 from cron.scheduler_delivery_room import (
     ROOM_PLATFORM, deliver_to_room, parse_room_deliver_token, resolve_room_target)
 from cron import scheduler_delivery_origin as _origin
-from cron.scheduler_delivery_media import _send_media_via_adapter
+from cron.scheduler_delivery_media import _notify_media_failures, _send_media_via_adapter
 from cron import scheduler_preflight as _preflight
 from cron import scheduler_script as _script
 from cron.scheduler_delivery_standalone import (

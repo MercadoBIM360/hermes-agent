@@ -24,6 +24,7 @@ def _send_media_via_adapter(
     from agent.async_utils import safe_schedule_threadsafe
     job_ref = {"id": job.get("id", "?")}
     errors: list = []
+    failed: list = []  # paths the chat must hear about: the MEDIA tag is already gone from the text
     requested = [(str(p), v) for p, v in (media_files or [])]
     media_files = BasePlatformAdapter.filter_media_delivery_paths(media_files)
     # Report paths the safety filter dropped (missing file, denied prefix, strict-mode miss).
@@ -35,6 +36,7 @@ def _send_media_via_adapter(
             dropped = True
         if dropped:
             errors.append(f"attachment dropped by media path policy: {raw_path}")
+            failed.append(raw_path)
 
     route_platform = platform if platform is not None else getattr(adapter, "platform", None)
     for media_path, _is_voice in media_files:
@@ -58,7 +60,7 @@ def _send_media_via_adapter(
             if future is None:
                 _note_target_error(
                     job_ref, f"cannot send media {media_path}: gateway loop unavailable", errors)
-                return errors
+                return errors  # no loop: no notice could be sent either
             try:
                 # Large attachments can exceed 30s: _get_media_send_timeout(), widened by file size.
                 result = future.result(timeout=_script._media_send_timeout_for(media_path))
@@ -76,8 +78,30 @@ def _send_media_via_adapter(
                     f"media send failed for {media_path}: {getattr(result, 'error', 'unknown')}",
                     errors,
                 )
+                if not (isinstance(raw, dict) and raw.get("failure_notice_sent")):
+                    failed.append(media_path)
         except Exception as e:
             # TimeoutError etc. have an empty str(); fall back to the class name.
             _note_target_error(
                 job_ref, f"failed to send media {media_path}: {str(e) or type(e).__name__}", errors)
+            failed.append(media_path)
+    _notify_media_failures(adapter, chat_id, failed, metadata, loop, errors)
     return errors
+
+
+def _notify_media_failures(adapter, chat_id: str, paths: list, metadata: dict | None, loop, errors: list) -> None:
+    """The gateway reply path's "couldn't deliver the attachment" notice, for cron: the text already
+    went out without its MEDIA tags, so a lost image must not be silent in the chat. A notice that
+    cannot be sent is only logged; the attachment error is already in ``errors``."""
+    import logging
+    from agent.async_utils import safe_schedule_threadsafe
+    notify = getattr(adapter, "_notify_media_delivery_failure", None)
+    if notify is None:
+        return
+    for path in paths:
+        try:
+            future = safe_schedule_threadsafe(notify(chat_id, path, metadata=metadata), loop)
+            if future is not None:
+                future.result(timeout=30)
+        except Exception:
+            logging.getLogger(__name__).warning("cron: media failure notice for %s not sent", path, exc_info=True)
