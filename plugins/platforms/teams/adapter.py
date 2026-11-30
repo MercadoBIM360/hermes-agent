@@ -188,6 +188,40 @@ def _env_enablement() -> dict | None:
     return seed
 
 
+# BW layer (MercadoBIM360/bw-agente#144, never upstream): the "Aprovar plano" click and the avisos-prs
+# cron card are handled by $HERMES_HOME/scripts/bw_plano.py, loaded only when used, so a missing or
+# broken module costs the click a message and the cron its card, never the gateway or a raw marker.
+_BW_PLANO_ACTION = "bw_plano_aprovar"
+_BW_CARD_MARKER = "BW-CARD "
+
+
+def _bw_plano() -> Any:
+    """Load $HERMES_HOME/scripts/bw_plano.py afresh; raises when it is missing or fails to import."""
+    from hermes_constants import get_hermes_home
+    path = get_hermes_home() / "scripts" / "bw_plano.py"
+    spec = importlib.util.spec_from_file_location("bw_plano", path)
+    if not path.is_file() or spec is None or spec.loader is None:
+        raise FileNotFoundError(f"bw_plano.py ausente em {path.parent}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _bw_sem_marcador(text: str) -> str:
+    return "\n".join(line for line in text.split("\n") if not line.startswith(_BW_CARD_MARKER))
+
+
+def _bw_so_texto(text: str) -> str:
+    """Text with no BW-CARD marker line: bw_plano.so_texto when it loads, the marker lines dropped regardless."""
+    if _BW_CARD_MARKER not in text:
+        return text
+    try:
+        text = _bw_plano().so_texto(text)
+    except Exception as e:
+        logger.warning("[teams] bw_plano.so_texto unavailable, dropping the card markers: %s", e)
+    return _bw_sem_marcador(text)
+
+
 async def _standalone_send(
     pconfig, chat_id: str, message: str, *,
     thread_id: Optional[str] = None, media_files: Optional[list] = None, force_document: bool = False,
@@ -196,6 +230,7 @@ async def _standalone_send(
     ``send_message_tool._send_via_adapter`` when the gateway runner is not in this process
     (``hermes cron``). ``TEAMS_SERVICE_URL`` is allowlisted and ``chat_id`` charset-checked
     (SSRF/path traversal). ``media_files`` / ``force_document`` are signature parity only — text-only."""
+    message = _bw_so_texto(message)
     extra = getattr(pconfig, "extra", {}) or {}
     client_id, client_secret, tenant_id = _credentials(pconfig)
     if not (client_id and client_secret and tenant_id):
@@ -661,6 +696,8 @@ class TeamsAdapter(BasePlatformAdapter):
         data = ctx.activity.value.action.data or {}
         hermes_action = data.get("hermes_action", "")
         session_key = data.get("session_key", "")
+        if hermes_action == _BW_PLANO_ACTION:
+            return await self._bw_plano_clique(ctx)
         if not hermes_action or not session_key:
             return self._invoke_message(t("platform.teams.approval.unknown_action"))
         denied = self._card_action_denied(ctx.activity.from_)
@@ -683,6 +720,44 @@ class TeamsAdapter(BasePlatformAdapter):
         body = _approval_body(cmd, desc)
         body.append(TextBlock(text=t(_APPROVAL_LABEL_KEYS[choice]), wrap=True, weight="Bolder"))
         return self._invoke_card(body)
+
+    async def _bw_plano_clique(self, ctx: Any) -> InvokeResponse[AdaptiveCardActionMessageResponse]:
+        """The "Aprovar plano" click, behind the same allowlist as approval cards, answered by bw_plano.clique."""
+        denied = self._card_action_denied(ctx.activity.from_)
+        if denied:
+            return self._invoke_message(denied)
+        try:
+            return await _bw_plano().clique(self, ctx)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning("[teams] bw_plano click failed: %s", e, exc_info=True)
+            return self._invoke_message(
+                f"A aprovação de plano pelo Teams não está disponível neste gateway (bw_plano: {e}). "
+                "Aprove pelo GitHub com o rótulo plano:aprovado.")
+
+    async def _bw_entregar_cron(self, chat_id: str, content: str, reply_to: Optional[str],
+                                metadata: dict[str, Any]) -> SendResult:
+        """A cron text carrying a BW-CARD marker: bw_plano.entregar_cron sends the plan card, the rest as
+        text. If bw_plano is missing or raises before anything went out, the whole text goes as text."""
+        sent: list = []
+
+        async def enviar_texto(text: str) -> SendResult:
+            result = await self.send(chat_id, _bw_sem_marcador(text), reply_to)
+            sent.append(result)
+            return result
+
+        try:
+            from hermes_constants import get_hermes_home
+            result = await _bw_plano().entregar_cron(self, chat_id, content, metadata, enviar_texto, get_hermes_home())
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning("[teams] bw_plano cron delivery failed, sending text: %s", e, exc_info=True)
+            return sent[-1] if sent else await enviar_texto(content)
+        if isinstance(result, SendResult):
+            return result
+        return sent[-1] if sent else SendResult(success=True, message_id=getattr(result, "id", None))
 
     @staticmethod
     def _card_action_denied(from_account: Any) -> Optional[str]:
@@ -749,6 +824,8 @@ class TeamsAdapter(BasePlatformAdapter):
     ) -> SendResult:
         if not self._app:
             return SendResult(success=False, error="Teams app not initialized")
+        if (metadata or {}).get("job_id") and _BW_CARD_MARKER in content:  # only cron sends carry job_id
+            return await self._bw_entregar_cron(chat_id, content, reply_to, metadata)
         target = self._reply_target(chat_id, reply_to)
         last_message_id = None
         for chunk in self.truncate_message(self.format_message(content)):
