@@ -102,3 +102,51 @@ def test_deliver_result_hands_policy_dropped_paths_to_the_live_lane(monkeypatch)
     assert seen["text"].strip() == "Pedido #37 terminou"
     assert seen["media"] == [] and seen["dropped"] == ["/nao/existe/render-iso.png"]
     assert err and "dropped by media path" in err
+
+
+def test_deliver_result_does_not_count_remote_fetched_media_as_dropped(monkeypatch, png):
+    """A sandbox path the host cannot see is fetched to a local copy: the image is delivered, so no notice."""
+    from cron import scheduler_delivery as sd
+    import gateway.config
+    import gateway.media_fetch
+
+    seen = {}
+
+    def fake_live(t, cleaned_text, media_files, *, target_errors, delivery_errors, unverified_targets,
+                  dropped_media=()):
+        seen.update(media=list(media_files), dropped=list(dropped_media))
+        return True
+
+    monkeypatch.setattr(gateway.media_fetch, "fetch_remote_media",
+                        lambda raw: png if raw == "/sandbox/render-iso.png" else None)
+    monkeypatch.setattr(sd, "_resolve_delivery_targets", lambda job, **kw: [{"platform": "teams", "chat_id": "C1"}])
+    monkeypatch.setattr(gateway.config, "load_gateway_config", lambda: SimpleNamespace())
+    monkeypatch.setattr(sd, "_prepare_target_delivery",
+                        lambda job, target, **kw: SimpleNamespace(live_adapter_ready=True, force_document=False))
+    monkeypatch.setattr(sd, "_deliver_via_live_adapter", fake_live)
+    job = {"id": "j", "name": "previa-37", "wrap_response": False}
+    err = sd._deliver_result(job, "Pedido #37 terminou\nMEDIA:/sandbox/render-iso.png", adapters={}, loop=object())
+    assert [p for p, _ in seen["media"]] == [png]
+    assert seen["dropped"] == []
+    assert not err
+
+
+def test_relay_policy_drop_notice_carries_routed_metadata(monkeypatch):
+    """The notice for a refused path goes out with the same relay routing as the attachments would."""
+    from cron import scheduler_delivery as sd
+    from gateway.config import Platform
+
+    notices = []
+    monkeypatch.setattr(sd, "_live_route_metadata", lambda t: (None, {}, {"notify": True}))
+    monkeypatch.setattr(sd, "_live_send_text", lambda t, text, *a, **kw: (True, False, "m1"))
+    monkeypatch.setattr(sd, "_seed_live_delivery_sessions", lambda t, mid: None)
+    monkeypatch.setattr(sd, "_notify_media_failures",
+                        lambda adapter, chat_id, paths, metadata, loop, errors: notices.append((chat_id, paths, metadata)))
+    home = SimpleNamespace(chat_id="C1", user_id="U9", scope_id="S9")
+    t = SimpleNamespace(job={"id": "j"}, is_relay=True, platform=Platform.SLACK, chat_id="C1", thread_id=None,
+                        config=SimpleNamespace(get_home_channel=lambda p: home), runtime_adapter=object(),
+                        loop=object(), where="slack:C1", platform_name="slack")
+    assert sd._deliver_via_live_adapter(t, "Pedido #37 terminou", [], target_errors=[], delivery_errors=[],
+                                        unverified_targets=[], dropped_media=["/nao/existe/render-iso.png"])
+    assert notices == [("C1", ["/nao/existe/render-iso.png"],
+                        {"notify": True, "_relay_logical_platform": "slack", "user_id": "U9", "scope_id": "S9"})]

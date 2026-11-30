@@ -1371,10 +1371,8 @@ def _resolve_named_dm_topic(t: _TargetDelivery, topic_name: str, metadata: dict,
     return True
 
 
-def _live_send_media(
-    t: _TargetDelivery, media_metadata: dict, media_files: list, delivery_errors: list,
-    unverified_targets: list, topic_name: Optional[str] = None) -> None:
-    """Send extracted media as native attachments with the same routing as the text send."""
+def _routed_media_metadata(t: _TargetDelivery, media_metadata: dict) -> dict:
+    """Media metadata plus the relay routing (logical platform, home user/scope) attachments need."""
     routed_media_metadata = dict(media_metadata or {})
     if t.is_relay:
         routed_media_metadata["_relay_logical_platform"] = t.platform.value
@@ -1384,6 +1382,14 @@ def _live_send_media(
                 routed_media_metadata["user_id"] = logical_home.user_id
             if logical_home.scope_id:
                 routed_media_metadata["scope_id"] = logical_home.scope_id
+    return routed_media_metadata
+
+
+def _live_send_media(
+    t: _TargetDelivery, media_metadata: dict, media_files: list, delivery_errors: list,
+    unverified_targets: list, topic_name: Optional[str] = None) -> None:
+    """Send extracted media as native attachments with the same routing as the text send."""
+    routed_media_metadata = _routed_media_metadata(t, media_metadata)
     _media_errors = _send_media_via_adapter(
         t.runtime_adapter, t.chat_id, media_files, routed_media_metadata or None, t.loop, t.job,
         platform=t.platform, force_document=t.force_document,
@@ -1495,7 +1501,8 @@ def _deliver_via_live_adapter(
                                "(live adapter confirmation timed out)", delivery_errors)
         if adapter_ok and not timed_out and dropped_media:
             # Already counted in run status (policy_drop_errors); here only the chat notice.
-            _notify_media_failures(t.runtime_adapter, t.chat_id, list(dropped_media), media_metadata, t.loop, [])
+            _notify_media_failures(t.runtime_adapter, t.chat_id, list(dropped_media),
+                                   _routed_media_metadata(t, media_metadata) or None, t.loop, [])
 
         if adapter_ok:
             logger.info(
@@ -1794,11 +1801,12 @@ def _deliver_result(
     # failing curl with an API key, summarised a config file) sent it verbatim to the chat.
     cleaned_delivery_content = _redact_cron_payload(cleaned_delivery_content, "delivery content")
     requested_media = len(media_files)
-    requested_paths = [str(p) for p, _ in media_files]
-    media_files = BasePlatformAdapter.filter_media_delivery_paths(media_files)
+    # The filter reports what it dropped (as gateway/outbound/send.py does): revalidating the raw path
+    # would miss the remote-fetch fallback, which copies a sandbox file to another local path.
+    _drops: list = []
+    media_files = BasePlatformAdapter.filter_media_delivery_paths(media_files, dropped=_drops)
     # The raw paths the filter dropped: the live lane tells the chat, as the gateway reply path does.
-    _kept = {p for p, _ in media_files}
-    dropped_media = [p for p in requested_paths if BasePlatformAdapter.validate_media_delivery_path(p) not in _kept]
+    dropped_media = [d["path"] for d in _drops]
     # Policy-dropped attachments will never be sent on ANY lane — record them in run status.
     _policy_dropped = requested_media - len(media_files)
     policy_drop_errors = [
