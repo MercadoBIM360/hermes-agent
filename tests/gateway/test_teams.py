@@ -1299,3 +1299,60 @@ async def test_typing_uses_the_cached_service_url_and_is_not_remembered():
     assert send.await_args.kwargs["service_url"] == _CHANNEL_URL
     assert "sent-1" not in adapter._sent_ids
 
+
+# ---------------------------------------------------------------------------
+# Tests: a cron image that did not reach Teams gets the notice in the same thread
+# (MercadoBIM360/bw-agente#21: the "Pedido #n terminou" text goes out without its MEDIA tag)
+# ---------------------------------------------------------------------------
+
+_THREAD = f"{_CHANNEL};messageid=1794139301823"
+
+
+def _run_cron_media(adapter, paths):
+    """cron's live lane, as the scheduler thread runs it: blocking on the gateway loop."""
+    import asyncio
+    import threading
+    from cron.scheduler_delivery_media import _send_media_via_adapter
+
+    loop = asyncio.new_event_loop()
+    worker = threading.Thread(target=loop.run_forever, daemon=True)
+    worker.start()
+    try:
+        return _send_media_via_adapter(adapter, _THREAD, [(p, False) for p in paths], None, loop, {"id": "previa-37"})
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        worker.join(timeout=5)
+        loop.close()
+
+
+def _sent_texts(send):
+    return [(c.args[0], c.args[1]) for c in send.await_args_list]
+
+
+def test_cron_image_teams_refused_gets_a_notice_in_the_same_thread(tmp_path):
+    png = tmp_path / "render-iso.png"
+    png.write_bytes(b"\x89PNG\r\n\x1a\n")
+    adapter, send = _send_adapter(conv_id=_THREAD)
+    send.side_effect = [RuntimeError("upload rejected"), SimpleNamespace(id="notice-1")]
+    errors = _run_cron_media(adapter, [str(png)])
+    assert errors and any("upload rejected" in e for e in errors)
+    assert send.await_count == 2
+    assert [target for target, _ in _sent_texts(send)] == [_THREAD, _THREAD]
+    assert "render-iso.png" in send.await_args_list[1].args[1]
+
+
+def test_cron_image_teams_delivered_has_no_notice(tmp_path):
+    png = tmp_path / "render-iso.png"
+    png.write_bytes(b"\x89PNG\r\n\x1a\n")
+    adapter, send = _send_adapter(conv_id=_THREAD)
+    assert _run_cron_media(adapter, [str(png)]) == []
+    send.assert_awaited_once()
+
+
+def test_cron_image_missing_file_gets_a_notice_in_the_same_thread(tmp_path):
+    missing = str(tmp_path / "f0" / "render-iso.png")
+    adapter, send = _send_adapter(conv_id=_THREAD)
+    errors = _run_cron_media(adapter, [missing])
+    assert errors and any("dropped by media path policy" in e for e in errors)
+    send.assert_awaited_once()
+    assert send.await_args.args[0] == _THREAD and "render-iso.png" in send.await_args.args[1]

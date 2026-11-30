@@ -1490,12 +1490,12 @@ def _deliver_via_live_adapter(
                 t, topic_name, media_metadata, delivery_errors, len(media_files), refresh=False) or bool(text_to_send)
         if adapter_ok and not timed_out and media_files:
             _live_send_media(t, media_metadata, media_files, delivery_errors, unverified_targets, topic_name)
-        if adapter_ok and not timed_out and dropped_media:
-            # Already counted in run status (policy_drop_errors); here only the chat notice.
-            _notify_media_failures(t.runtime_adapter, t.chat_id, list(dropped_media), media_metadata, t.loop, [])
         elif timed_out and media_files:
             _note_target_error(job, f"{len(media_files)} media attachment(s) not delivered to {t.where} "
                                "(live adapter confirmation timed out)", delivery_errors)
+        if adapter_ok and not timed_out and dropped_media:
+            # Already counted in run status (policy_drop_errors); here only the chat notice.
+            _notify_media_failures(t.runtime_adapter, t.chat_id, list(dropped_media), media_metadata, t.loop, [])
 
         if adapter_ok:
             logger.info(
