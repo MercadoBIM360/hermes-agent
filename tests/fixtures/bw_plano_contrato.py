@@ -1,7 +1,7 @@
 """Stand-in for the BW layer's ``$HERMES_HOME/scripts/bw_plano.py`` (MercadoBIM360/bw-agente#133).
 
 The Teams adapter's BW glue (MercadoBIM360/bw-agente#144) loads that module at use and calls three
-names on it. This stand-in implements the same contract, standard library only, so
+names on it, and calls back the adapter's ``_send_card`` and ``_bw_editar_card``. This stand-in implements the same contract, standard library only, so
 ``tests/gateway/test_teams_bw_plano.py`` drives the real adapter and SDK through it; point
 ``BW_PLANO_PY`` at the real module to run the same tests against it.
 
@@ -9,7 +9,9 @@ names on it. This stand-in implements the same contract, standard library only, 
   ``{repo, numero, planoId, aprovador: {aadId, nome}}`` to the factory's Unix socket, one line
   back, ``{"ok": true}`` or ``{"ok": false, "motivo": ...}``.
 - ``await entregar_cron(adapter, chat_id, texto, metadata, enviar_texto, hermes_home)`` delivers the
-  ``avisos-prs`` cron text: an aviso whose last line is ``BW-CARD {json}`` goes out as a card.
+  ``avisos-prs`` cron text: an aviso whose last line is ``BW-CARD {json}`` with ``planoUrl`` goes out as
+  a card (its activity id kept in ``$HERMES_HOME``); one with ``{"atualizacao": {...}}`` and no ``planoUrl``
+  edits that card in place through ``adapter._bw_editar_card(chat_id, activity_id, card)``.
 - ``so_texto(texto)`` drops the marker lines, for the text-only standalone send.
 """
 
@@ -103,6 +105,48 @@ def card_do_plano(dados, cards):
     ])
 
 
+def _arquivo_cards(hermes_home):
+    return os.path.join(str(hermes_home), "bw_plano_cards.json")
+
+
+def _chave(repo, numero, plano_id):
+    return f"{repo}#{numero}#{plano_id}"
+
+
+def _ler_cards(hermes_home):
+    try:
+        with open(_arquivo_cards(hermes_home), encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def _guardar_card(hermes_home, dados, activity_id):
+    plano_id = int(dados["planoUrl"].rsplit("#issuecomment-", 1)[1])
+    guardados = _ler_cards(hermes_home)
+    guardados[_chave(dados["repo"], dados["numero"], plano_id)] = activity_id
+    with open(_arquivo_cards(hermes_home), "w", encoding="utf-8") as f:
+        json.dump(guardados, f)
+
+
+def card_do_estado(atualizacao, cards):
+    repo, numero, plano_id = atualizacao["repo"], atualizacao["numero"], atualizacao["planoId"]
+    return cards.AdaptiveCard().with_version("1.4").with_body([
+        cards.TextBlock(text=f"Plano {atualizacao['estado']}: {repo}#{numero}", wrap=True, weight="Bolder"),
+    ]).with_actions([
+        cards.OpenUrlAction(title="Plano detalhado",
+                            url=f"https://github.com/{repo}/issues/{numero}#issuecomment-{plano_id}"),
+    ])
+
+
+async def _editar(adapter, chat_id, atualizacao, cards, hermes_home):
+    activity_id = _ler_cards(hermes_home).get(
+        _chave(atualizacao["repo"], atualizacao["numero"], atualizacao["planoId"]))
+    if activity_id:
+        return await adapter._bw_editar_card(chat_id, activity_id, card_do_estado(atualizacao, cards))
+    return None
+
+
 async def entregar_cron(adapter, chat_id, texto, metadata, enviar_texto, hermes_home):
     if not _job_avisos_prs(hermes_home, (metadata or {}).get("job_id")):
         return await enviar_texto(so_texto(texto))
@@ -113,10 +157,15 @@ async def entregar_cron(adapter, chat_id, texto, metadata, enviar_texto, hermes_
         if linhas and linhas[-1].startswith(MARCADOR):
             reserva = "\n".join(linhas[:-1])
             try:
-                card = card_do_plano(json.loads(linhas[-1][len(MARCADOR):]), cards)
-                resultado = await adapter._send_card(chat_id, card)
+                dados = json.loads(linhas[-1][len(MARCADOR):])
+                if "planoUrl" not in dados:
+                    resultado = await _editar(adapter, chat_id, dados["atualizacao"], cards, hermes_home) or resultado
+                    continue
+                resultado = await adapter._send_card(chat_id, card_do_plano(dados, cards))
+                _guardar_card(hermes_home, dados, resultado.id)
                 continue
             except Exception:
                 aviso = reserva
-        resultado = await enviar_texto(aviso)
+        if aviso.strip():
+            resultado = await enviar_texto(aviso)
     return resultado

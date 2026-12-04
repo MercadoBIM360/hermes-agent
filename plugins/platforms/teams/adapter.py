@@ -683,6 +683,26 @@ class TeamsAdapter(BasePlatformAdapter):
             self._remember_sent(result)
         return result
 
+    async def _bw_editar_card(self, chat_id: str, activity_id: str, card: AdaptiveCard) -> Any:
+        """BW layer (MercadoBIM360/bw-agente#180): replace the card of an activity this bot sent. The
+        name is the contract with bw_plano.py, which calls it and looks for it in the installed adapter.
+        A send carrying the activity id is an update to the SDK; it is not a new message, so it stays out
+        of the mention exemption. Raises when the update fails, after a warning that names only the
+        error type (the SDK's text may echo a token or an AAD id)."""
+        # Imported here like _send_card: the module never imports microsoft_teams at the top, since the
+        # SDK loads a cwd .env on import (see _probe_teams_sdk_available).
+        from microsoft_teams.api import MessageActivityInput
+        if not self._app:
+            raise RuntimeError("Teams app not initialized")
+        try:
+            return await self._send_via_conv_ref(
+                chat_id, MessageActivityInput().add_card(card).with_id(activity_id), remember=False)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning("[teams] _bw_editar_card failed for activity %s: %s", activity_id, type(e).__name__)
+            raise
+
     def _reply_target(self, chat_id: str, reply_to: Optional[str]) -> str:
         """The conversation a reply goes to. In a channel, a numeric ``reply_to`` threads under that
         message (``<channel>;messageid=<reply_to>``) unless ``chat_id`` already names a thread.
@@ -763,7 +783,10 @@ class TeamsAdapter(BasePlatformAdapter):
         sent: list = []
 
         async def enviar_texto(text: str) -> SendResult:
-            result = await self.send(chat_id, _bw_sem_marcador(text), reply_to)
+            text = _bw_sem_marcador(text)
+            if not text.strip():  # only markers (an update with no aviso): nothing goes to the group
+                return SendResult(success=True)
+            result = await self.send(chat_id, text, reply_to)
             sent.append(result)
             return result
 
