@@ -663,6 +663,17 @@ class TeamsAdapter(BasePlatformAdapter):
             self._remember_sent(result)
         return result
 
+    async def _bw_editar_card(self, chat_id: str, activity_id: str, card: AdaptiveCard) -> Any:
+        """BW layer (MercadoBIM360/bw-agente#180): replace the card of an activity this bot sent. The
+        name is the contract with bw_plano.py, which calls it and looks for it in the installed adapter.
+        A send carrying the activity id is an update to the SDK; it is not a new message, so it stays out
+        of the mention exemption. Raises when the update fails."""
+        from microsoft_teams.api import MessageActivityInput
+        if not self._app:
+            raise RuntimeError("Teams app not initialized")
+        return await self._send_via_conv_ref(chat_id, MessageActivityInput().add_card(card).with_id(activity_id),
+                                             remember=False)
+
     def _reply_target(self, chat_id: str, reply_to: Optional[str]) -> str:
         """The conversation a reply goes to. In a channel, a numeric ``reply_to`` threads under that
         message (``<channel>;messageid=<reply_to>``) unless ``chat_id`` already names a thread.
