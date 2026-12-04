@@ -207,6 +207,23 @@ def _bw_plano() -> Any:
     return module
 
 
+def _bw_channel_files_mod() -> Any:
+    """plugins/platforms/teams/channel_files.py, loaded by path (the adapter itself is loaded by path, outside the
+    ``plugins.platforms.teams`` package, so a relative import would not resolve). MercadoBIM360/bw-agente#175."""
+    name = "bw_teams_channel_files"
+    if name in sys.modules:
+        return sys.modules[name]
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name("channel_files.py"))
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module  # dataclasses look the module up while the class body runs
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        sys.modules.pop(name, None)
+        raise
+    return module
+
+
 def _bw_sem_marcador(text: str) -> str:
     return "\n".join(line for line in text.split("\n") if not line.startswith(_BW_CARD_MARKER))
 
@@ -413,6 +430,8 @@ class TeamsAdapter(BasePlatformAdapter):
         # prompt id → (command preview, reason) for the resolved card; button data carries only the id,
         # because a copy per button can push a long non-ASCII command past Teams' ~28 KB card cap.
         self._approval_previews: dict[str, tuple[str, str]] = {}
+        # BW (bw-agente#175): documents to a channel thread go up to the channel's SharePoint folder.
+        self._bw_files: Any = None
 
     @staticmethod
     def _parse_require_mention(config) -> bool:
@@ -546,6 +565,7 @@ class TeamsAdapter(BasePlatformAdapter):
         conv_id = getattr(conv, "id", None)
         if conv_id:  # cache the conversation reference for proactive sends (approval cards, etc.)
             self._conv_refs[conv_id] = ctx.conversation_ref
+            self._bw_remember_team(conv_id, activity)
         text = activity.text if hasattr(activity, "text") and activity.text else ""
         if self._require_mention and getattr(conv, "conversation_type", None) != "personal":
             # RSC-delivered history: every channel/groupChat message arrives. Keep the ones that
@@ -892,8 +912,97 @@ class TeamsAdapter(BasePlatformAdapter):
 
     async def send_document(self, chat_id: str, file_path: str, caption: Optional[str] = None, file_name: Optional[str] = None,
                             reply_to: Optional[str] = None, metadata: Optional[dict[str, Any]] = None, **kwargs) -> SendResult:
+        uploaded = await self._bw_upload_to_channel(chat_id, file_path, file_name)
+        if uploaded is not None:
+            return await self._bw_send_file_card(chat_id, uploaded, caption)
         return await self._send_media_attachment(
             chat_id, file_path, "application/octet-stream", caption=caption, media_label="document")
+
+    # -- BW (MercadoBIM360/bw-agente#175, never upstream): a document as a real file in a channel thread ----------
+    def _bw_channel_files(self) -> Any:
+        """The Graph uploader, or None when it cannot exist here (no credentials, TEAMS_CHANNEL_FILES=off)."""
+        if self._bw_files is None:
+            if _get_scoped_secret("TEAMS_CHANNEL_FILES", "").strip().lower() in {"0", "off", "false", "no"}:
+                return None
+            if not (self._client_id and self._client_secret and self._tenant_id):
+                return None
+            from hermes_constants import get_hermes_home
+            mod = _bw_channel_files_mod()
+            self._bw_files = mod.ChannelFiles(
+                self._tenant_id, self._client_id, self._client_secret, state_path=get_hermes_home() / "teams-canais.json",
+                folder=_get_scoped_secret("TEAMS_FILES_FOLDER", "") or mod.DEFAULT_FOLDER,
+                team_details=self._bw_team_aad_id)
+        return self._bw_files
+
+    def _bw_remember_team(self, conv_id: str, activity: Any) -> None:
+        """An inbound channel message names its team (``channelData.team``): keep it for the channel's files folder."""
+        try:
+            team = getattr(getattr(activity, "channel_data", None), "team", None)
+            if team is None or (files := self._bw_channel_files()) is None:
+                return
+            files.remember(conv_id, team_id=getattr(team, "aad_group_id", None), team_thread=getattr(team, "id", None))
+        except Exception as e:  # never costs the message
+            logger.debug("[teams] could not remember the channel's team: %s", e)
+
+    async def _bw_team_aad_id(self, team_thread: str) -> Optional[str]:
+        """Bot Framework team details (``GET v3/teams/<team thread>``) → the team's AAD group id."""
+        import httpx
+        from urllib.parse import quote
+        conv_ref = self._conv_refs.get(team_thread)
+        service_url = _validate_teams_service_url(
+            getattr(conv_ref, "service_url", None) or self._extra.get("service_url")
+            or _get_scoped_secret("TEAMS_SERVICE_URL", "") or _DEFAULT_TEAMS_SERVICE_URL)
+        if service_url is None:
+            return None
+        token = await self._get_botframework_token()
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.get(f"{service_url}v3/teams/{quote(team_thread, safe='')}",
+                                    headers={"Authorization": f"Bearer {token}"})
+        if resp.status_code >= 400:
+            return None
+        return resp.json().get("aadGroupId")
+
+    async def _bw_upload_to_channel(self, chat_id: str, file_path: str, file_name: Optional[str]) -> Any:
+        """Upload a local file to the channel's files folder; None (and the old inline path) when the chat is not a
+        channel, the source is a URL, or the upload failed: that path, refused, gives the "Couldn't deliver" notice."""
+        if file_path.startswith(("http://", "https://")) or not self._app:
+            return None
+        try:
+            files = self._bw_channel_files()
+            mod = _bw_channel_files_mod()
+            if files is None or not mod.channel_of(chat_id):
+                return None
+            path = file_path.removeprefix("file://")
+            uploaded = await files.upload(chat_id, path, file_name)
+            logger.info("[teams] document %s uploaded to the channel folder: %s", Path(path).name, uploaded.web_url)
+            return uploaded
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning("[teams] channel folder upload of %s failed, sending inline: %s", Path(file_path).name, e)
+            return None
+
+    async def _bw_send_file_card(self, chat_id: str, uploaded: Any, caption: Optional[str]) -> SendResult:
+        """The file card (``application/vnd.microsoft.teams.card.file.info``) pointing at the uploaded file, with the
+        SharePoint link as the text; if Teams refuses the card, the text alone (the link opens the file in Teams)."""
+        from microsoft_teams.api import Attachment, MessageActivityInput
+        mod = _bw_channel_files_mod()
+        link = f"[{uploaded.name}]({uploaded.web_url})"
+        text = f"{caption}\n\n{link}" if caption else link
+        try:
+            activity = MessageActivityInput().add_attachments(Attachment(
+                content_type=mod.FILE_CARD, content_url=uploaded.web_url, name=uploaded.name,
+                content=uploaded.card_content()))
+            # The link goes in the text too: it opens the file in Teams even where a client does not draw the card.
+            activity = activity.add_text(text)
+            result = await self._send_via_conv_ref(chat_id, activity)
+            return SendResult(success=True, message_id=getattr(result, "id", None))
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            shown = describe_proxy_error(e, env_proxy_for_redaction(*_TEAMS_SDK_URLS))
+            logger.warning("[teams] file card refused, sending the link: %s", shown or e)
+        return await self.send(chat_id, text)
 
     async def get_chat_info(self, chat_id: str) -> dict:
         return {"name": chat_id, "type": "unknown", "chat_id": chat_id}

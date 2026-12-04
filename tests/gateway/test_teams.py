@@ -1356,3 +1356,242 @@ def test_cron_image_missing_file_gets_a_notice_in_the_same_thread(tmp_path):
     assert errors and any("dropped by media path policy" in e for e in errors)
     send.assert_awaited_once()
     assert send.await_args.args[0] == _THREAD and "render-iso.png" in send.await_args.args[1]
+
+
+# ---------------------------------------------------------------------------
+# Tests: a document to a channel thread goes up to the channel's SharePoint folder (MercadoBIM360/bw-agente#175)
+# Graph is faked with httpx.MockTransport; the Bot Framework send is the App.send mock of _send_adapter.
+# ---------------------------------------------------------------------------
+
+_GRAPH = "https://graph.microsoft.com/v1.0"
+_TEAM = "11111111-2222-3333-4444-555555555555"
+_OTHER_TEAM = "99999999-8888-7777-6666-555555555555"
+_FILE_GUID = "ABCDEF01-2345-6789-ABCD-EF0123456789"
+_WEB_URL = "https://contoso.sharepoint.com/sites/bw-ops/Shared%20Documents/Agente%20BW/familia.rfa"
+_SECRET = "valor-do-segredo-xyz"
+_TOKEN = "token-do-graph-abc"
+
+
+class _FakeActivity:
+    def __init__(self):
+        self.attachments, self.text = [], None
+
+    def add_attachments(self, *atts):
+        self.attachments.extend(atts)
+        return self
+
+    def add_text(self, text):
+        self.text = text
+        return self
+
+
+class _FakeAttachment:
+    def __init__(self, **kw):
+        self.__dict__.update(kw)
+
+
+class _FakeGraph:
+    """Records every request; answers token, filesFolder, sites, drives and uploads like Graph does."""
+
+    def __init__(self, *, team=_TEAM, upload_status=201, sites=None, owners=None):
+        self.requests, self.team, self.upload_status = [], team, upload_status
+        self.sites = sites or []
+        self.owners = owners or {}
+        self.received = b""
+
+    def __call__(self, request):
+        import httpx
+        self.requests.append(request)
+        url = str(request.url)
+        if url.startswith("https://login.microsoftonline.com/"):
+            return httpx.Response(200, json={"access_token": _TOKEN, "expires_in": 3600})
+        path = request.url.path
+        if path.endswith("/filesFolder"):
+            team = path.split("/teams/")[1].split("/")[0]
+            if team != self.team:
+                return httpx.Response(404, json={"error": {"message": "Channel does not belong to Team."}})
+            return httpx.Response(200, json={"id": "FOLDER1", "name": "root",
+                                             "parentReference": {"driveId": "b!drive"}})
+        if path.endswith("/sites/getAllSites"):
+            return httpx.Response(200, json={"value": self.sites})
+        if path.startswith("/v1.0/sites/") and path.endswith("/drive"):
+            site = path.split("/sites/")[1].split("/")[0]
+            owner = self.owners.get(site)
+            return httpx.Response(200, json={"id": "d", "owner": {"group": {"id": owner}} if owner else {"user": {}}})
+        if path.endswith("/createUploadSession"):
+            return httpx.Response(200, json={"uploadUrl": "https://contoso.sharepoint.com/upload/abc?tempauth=x"})
+        if url.startswith("https://contoso.sharepoint.com/upload/"):
+            self.received += request.content
+            total = int(request.headers["Content-Range"].split("/")[1])
+            if len(self.received) < total:
+                return httpx.Response(202, json={"nextExpectedRanges": [f"{len(self.received)}-"]})
+            return httpx.Response(201, json=self._item())
+        if request.method == "PUT" and path.endswith("/content"):
+            if self.upload_status >= 400:
+                return httpx.Response(self.upload_status, json={"error": {"message": "falhou"}})
+            self.received = request.content
+            return httpx.Response(201, json=self._item())
+        return httpx.Response(500, json={"error": {"message": f"unexpected {request.method} {url}"}})
+
+    @staticmethod
+    def _item():
+        return {"id": "ITEM1", "name": "familia.rfa", "webUrl": _WEB_URL, "eTag": f'"{{{_FILE_GUID}}},1"'}
+
+    def graph_calls(self):
+        return [r for r in self.requests if not str(r.url).startswith("https://login.microsoftonline.com/")]
+
+
+def _files_adapter(tmp_path, graph, monkeypatch, conv_id=_THREAD, state=None, conversation_type="channel"):
+    import httpx
+    adapter, send = _send_adapter(conversation_type=conversation_type, conv_id=conv_id)
+    adapter._client_secret = _SECRET
+    mod = _teams_mod._bw_channel_files_mod()
+    state_path = tmp_path / "teams-canais.json"
+    if state is not None:
+        state_path.write_text(json.dumps(state))
+    adapter._bw_files = mod.ChannelFiles("tenant", "bot-id", _SECRET, state_path=state_path,
+                                         transport=httpx.MockTransport(graph))
+    api = sys.modules["microsoft_teams.api"]
+    monkeypatch.setattr(api, "MessageActivityInput", _FakeActivity, raising=False)
+    monkeypatch.setattr(api, "Attachment", _FakeAttachment, raising=False)
+    return adapter, send, mod, state_path
+
+
+def _rfa(tmp_path, size=1000):
+    path = tmp_path / "familia.rfa"
+    path.write_bytes(bytes(range(256)) * (size // 256) + b"x" * (size % 256))
+    return path
+
+
+@pytest.mark.anyio
+async def test_channel_document_goes_up_to_sharepoint_and_arrives_as_a_file_card(tmp_path, monkeypatch, caplog):
+    caplog.set_level("DEBUG")
+    graph = _FakeGraph()
+    adapter, send, mod, _ = _files_adapter(tmp_path, graph, monkeypatch, state={_CHANNEL: _TEAM})
+    rfa = _rfa(tmp_path)
+    result = await adapter.send_document(_THREAD, str(rfa))
+    assert result.success
+    put = [r for r in graph.graph_calls() if r.method == "PUT"]
+    assert len(put) == 1 and graph.received == rfa.read_bytes()
+    assert "/drives/b!drive/items/FOLDER1:/Agente%20BW/familia.rfa:/content" in str(put[0].url)
+    assert "conflictBehavior=rename" in str(put[0].url)
+    assert put[0].headers["Authorization"] == f"Bearer {_TOKEN}"
+    send.assert_awaited_once()
+    target, activity = send.await_args.args[0], send.await_args.args[1]
+    assert target == _THREAD  # the thread of the order, not the channel root
+    (att,) = activity.attachments
+    assert att.content_type == "application/vnd.microsoft.teams.card.file.info"
+    assert att.content_url == _WEB_URL and att.name == "familia.rfa"
+    assert att.content == {"uniqueId": _FILE_GUID, "fileType": "rfa"}
+    assert activity.text == f"[familia.rfa]({_WEB_URL})"
+    assert _SECRET not in caplog.text and _TOKEN not in caplog.text
+
+
+@pytest.mark.anyio
+async def test_channel_document_above_4mb_uses_an_upload_session_without_the_token(tmp_path, monkeypatch):
+    graph = _FakeGraph()
+    adapter, send, mod, _ = _files_adapter(tmp_path, graph, monkeypatch, state={_CHANNEL: _TEAM})
+    monkeypatch.setattr(mod, "SIMPLE_UPLOAD_MAX", 100)
+    monkeypatch.setattr(mod, "CHUNK", 64)
+    rfa = _rfa(tmp_path, size=150)
+    assert (await adapter.send_document(_THREAD, str(rfa))).success
+    frags = [r for r in graph.requests if str(r.url).startswith("https://contoso.sharepoint.com/upload/")]
+    assert [r.headers["Content-Range"] for r in frags] == ["bytes 0-63/150", "bytes 64-127/150", "bytes 128-149/150"]
+    assert all("Authorization" not in r.headers for r in frags)  # the upload URL is pre-authenticated
+    assert graph.received == rfa.read_bytes()
+    session = [r for r in graph.graph_calls() if str(r.url).endswith("/createUploadSession")]
+    assert json.loads(session[0].content) == {"item": {"@microsoft.graph.conflictBehavior": "rename"}}
+    assert send.await_args.args[1].attachments[0].content_url == _WEB_URL
+
+
+@pytest.mark.anyio
+async def test_channel_team_is_found_by_scanning_group_sites_and_remembered(tmp_path, monkeypatch):
+    sites = [{"id": "s-my", "webUrl": "https://contoso-my.sharepoint.com/personal/x"},
+             {"id": "s-other", "webUrl": "https://contoso.sharepoint.com/sites/outro"},
+             {"id": "s-bw", "webUrl": "https://contoso.sharepoint.com/sites/bw"},
+             {"id": "s-private", "webUrl": "https://contoso.sharepoint.com/sites/bw-ops"}]
+    graph = _FakeGraph(sites=sites, owners={"s-my": "nao-usar", "s-other": _OTHER_TEAM, "s-bw": _TEAM})
+    adapter, send, mod, state_path = _files_adapter(tmp_path, graph, monkeypatch)
+    rfa = _rfa(tmp_path)
+    assert (await adapter.send_document(_THREAD, str(rfa))).success
+    assert json.loads(state_path.read_text()) == {_CHANNEL: _TEAM}
+    assert not any("/sites/s-my/" in str(r.url) for r in graph.requests)  # OneDrive sites are skipped
+    graph.requests.clear()
+    assert (await adapter.send_document(_THREAD, str(rfa))).success
+    assert not any("getAllSites" in str(r.url) for r in graph.requests)  # second time: straight from the map
+
+
+@pytest.mark.anyio
+async def test_inbound_channel_message_remembers_its_team(tmp_path, monkeypatch):
+    graph = _FakeGraph()
+    adapter, send, mod, state_path = _files_adapter(tmp_path, graph, monkeypatch)
+    activity = SimpleNamespace(channel_data=SimpleNamespace(team=SimpleNamespace(
+        id="19:general@thread.tacv2", aad_group_id=_TEAM)))
+    adapter._bw_remember_team(_THREAD, activity)
+    assert json.loads(state_path.read_text()) == {_CHANNEL: _TEAM}
+    adapter._bw_remember_team("a:1personal", activity)  # a chat has no files folder: nothing kept
+    assert json.loads(state_path.read_text()) == {_CHANNEL: _TEAM}
+
+
+@pytest.mark.anyio
+async def test_team_thread_from_an_inbound_message_resolves_through_team_details(tmp_path, monkeypatch):
+    graph = _FakeGraph()
+    adapter, send, mod, state_path = _files_adapter(tmp_path, graph, monkeypatch)
+    adapter._bw_files._team_details = AsyncMock(return_value=_TEAM)
+    adapter._bw_remember_team(_THREAD, SimpleNamespace(channel_data=SimpleNamespace(team=SimpleNamespace(
+        id="19:general@thread.tacv2", aad_group_id=None))))
+    assert (await adapter.send_document(_THREAD, str(_rfa(tmp_path)))).success
+    adapter._bw_files._team_details.assert_awaited_once_with("19:general@thread.tacv2")
+    assert not any("getAllSites" in str(r.url) for r in graph.requests)
+    assert json.loads(state_path.read_text()) == {_CHANNEL: _TEAM}
+
+
+@pytest.mark.anyio
+async def test_refused_file_card_falls_back_to_the_sharepoint_link(tmp_path, monkeypatch):
+    graph = _FakeGraph()
+    adapter, send, mod, _ = _files_adapter(tmp_path, graph, monkeypatch, state={_CHANNEL: _TEAM})
+    send.side_effect = [RuntimeError("card not supported"), SimpleNamespace(id="link-1")]
+    result = await adapter.send_document(_THREAD, str(_rfa(tmp_path)))
+    assert result.success and send.await_count == 2
+    target, text = send.await_args_list[1].args[0], send.await_args_list[1].args[1]
+    assert target == _THREAD and f"[familia.rfa]({_WEB_URL})" in str(text)
+
+
+@pytest.mark.anyio
+async def test_personal_chat_document_never_calls_graph(tmp_path, monkeypatch):
+    graph = _FakeGraph()
+    adapter, send, mod, _ = _files_adapter(tmp_path, graph, monkeypatch, conv_id="a:1chat",
+                                           conversation_type="personal", state={_CHANNEL: _TEAM})
+    assert (await adapter.send_document("a:1chat", str(_rfa(tmp_path)))).success
+    assert graph.requests == []
+    assert send.await_args.args[1].attachments[0].content_url.startswith("data:application/octet-stream;base64,")
+
+
+def test_cron_rfa_upload_failure_falls_back_to_inline_and_the_notice(tmp_path, monkeypatch):
+    """Graph fails: the old inline path runs; Teams refuses it (too big), and the thread gets the
+    "Couldn't deliver" notice after the cron text, which carries the GitHub link (bw-agente#174)."""
+    graph = _FakeGraph(upload_status=500)
+    adapter, send, mod, _ = _files_adapter(tmp_path, graph, monkeypatch, state={_CHANNEL: _TEAM})
+    send.side_effect = [RuntimeError("413 Request Entity Too Large"), SimpleNamespace(id="notice-1")]
+    rfa = _rfa(tmp_path)
+    errors = _run_cron_media(adapter, [str(rfa)])
+    assert errors and any("413" in e for e in errors)
+    assert any(r.method == "PUT" for r in graph.graph_calls())
+    first = send.await_args_list[0].args[1]
+    assert first.attachments[0].content_url.startswith("data:")  # the inline try
+    assert send.await_args_list[1].args[0] == _THREAD and "familia.rfa" in str(send.await_args_list[1].args[1])
+
+
+def test_cron_rfa_reaches_the_thread_as_a_file_card(tmp_path, monkeypatch):
+    graph = _FakeGraph()
+    adapter, send, mod, _ = _files_adapter(tmp_path, graph, monkeypatch, state={_CHANNEL: _TEAM})
+    assert _run_cron_media(adapter, [str(_rfa(tmp_path))]) == []
+    send.assert_awaited_once()
+    assert send.await_args.args[0] == _THREAD
+    assert send.await_args.args[1].attachments[0].content_type == mod.FILE_CARD
+
+
+def test_channel_files_off_switch(tmp_path, monkeypatch):
+    adapter, send = _send_adapter()
+    monkeypatch.setenv("TEAMS_CHANNEL_FILES", "off")
+    assert adapter._bw_channel_files() is None
