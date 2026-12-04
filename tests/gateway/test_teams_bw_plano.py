@@ -187,15 +187,11 @@ async def test_click_denied_by_the_allowlist_never_opens_the_socket(fabrica):
     assert servidor.pedidos == []
 
 
-@pytest.mark.parametrize("modulo", [None, "raise RuntimeError('quebrado')\n",
+@pytest.mark.parametrize("modulo", ["", "raise RuntimeError('quebrado')\n",
                                     "async def clique(adapter, ctx, sdk=None):\n    raise RuntimeError('x')\n"],
                          ids=["missing", "import-error", "clique-raises"])
 async def test_click_without_a_working_bw_plano_answers_a_clear_message(bw_home, modulo):
-    path = bw_home / "scripts" / "bw_plano.py"
-    if modulo is None:
-        path.unlink()
-    else:
-        path.write_text(modulo)
+    _bw_plano_como(bw_home, modulo)
     text = _message(await _adapter()._on_card_action(_ctx()))
     assert "bw_plano" in text and "plano:aprovado" in text
 
@@ -261,10 +257,9 @@ async def test_update_marker_edits_the_card_the_cron_sent_in_place(bw_home):
     assert not any(a.get("verb") == "bw_plano_aprovar" for a in wire.get("actions", []))
     assert sent[1] == ("text", "PR #12 mesclado em MercadoBIM360/bw-agente")
     assert not any("BW-CARD" in item or "atualizacao" in item for kind, item in sent if kind == "text")
-    assert list(adapter._sent_ids).count("card-1") == 1  # the edit is no new message to exempt from mention
 
 
-async def test_editar_card_uses_the_conversations_service_url_else_the_apps_and_raises_on_error(bw_home):
+async def test_editar_card_uses_the_conversations_service_url_else_the_apps(bw_home):
     from microsoft_teams.cards import AdaptiveCard
     adapter, send = _sending_adapter()
     atividade = await adapter._bw_editar_card(_CHAT, "card-1", AdaptiveCard())
@@ -273,10 +268,48 @@ async def test_editar_card_uses_the_conversations_service_url_else_the_apps_and_
     adapter._conv_refs[_CHAT] = SimpleNamespace(service_url="https://smba.trafficmanager.net/amer/")
     await adapter._bw_editar_card(_CHAT, "card-1", AdaptiveCard())
     assert send.await_args.kwargs["service_url"] == "https://smba.trafficmanager.net/amer/"
-    assert list(adapter._sent_ids) == []
-    send.side_effect = RuntimeError("404 activity not found")
-    with pytest.raises(RuntimeError):
+
+
+def _resposta_no_grupo(reply_to_id: str):
+    """An unaddressed group message (no @mention) replying to ``reply_to_id``."""
+    from unittest.mock import MagicMock
+    activity = MagicMock(text="ok", id=f"act-resposta-{reply_to_id}", reply_to_id=reply_to_id, entities=[], attachments=[])
+    activity.from_ = MagicMock(aad_object_id=_GUID, name="Fulano")
+    activity.from_.id = "29:fulano"
+    activity.recipient = MagicMock()
+    activity.recipient.id = "28:bot-id"
+    activity.conversation = MagicMock(conversation_type="groupChat", tenant_id="t")
+    activity.conversation.id = _CHAT
+    activity.conversation.name = "PRs BW"
+    return MagicMock(activity=activity)
+
+
+async def test_an_edited_card_is_no_new_message_a_reply_to_it_still_needs_the_mention(bw_home):
+    from microsoft_teams.cards import AdaptiveCard
+    adapter = _teams.TeamsAdapter(PlatformConfig(enabled=True, extra={
+        "client_id": "bot-id", "client_secret": "secret", "tenant_id": "tenant", "require_mention": True}))
+    adapter._app = SimpleNamespace(id="bot-id", send=AsyncMock(return_value=SimpleNamespace(id="sent-1")))
+    adapter.handle_message = AsyncMock()
+    adapter.set_authorization_check(lambda *args, **kwargs: True)
+    await adapter._bw_editar_card(_CHAT, "card-1", AdaptiveCard())
+    await adapter._on_message(_resposta_no_grupo("card-1"))
+    adapter.handle_message.assert_not_awaited()
+    # Positive control: a reply to a message the bot did send is exempt from the mention.
+    await adapter._send_card(_CHAT, AdaptiveCard())
+    await adapter._on_message(_resposta_no_grupo("sent-1"))
+    adapter.handle_message.assert_awaited_once()
+
+
+async def test_a_failed_edit_raises_and_leaves_a_warning_without_secrets(bw_home, caplog):
+    from microsoft_teams.cards import AdaptiveCard
+    adapter, send = _sending_adapter()
+    send.side_effect = RuntimeError(f"401 Unauthorized: Bearer eyJsegredo.do.token for {_GUID}")
+    with caplog.at_level("WARNING"), pytest.raises(RuntimeError):
         await adapter._bw_editar_card(_CHAT, "card-1", AdaptiveCard())
+    avisos = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert avisos and any("_bw_editar_card" in r.getMessage() for r in avisos)
+    texto = caplog.text
+    assert "eyJsegredo" not in texto and _GUID not in texto and "secret" not in texto
 
 
 async def test_agent_reply_with_the_marker_never_reaches_bw_plano(bw_home):
@@ -293,23 +326,40 @@ async def test_cron_send_without_the_marker_never_loads_bw_plano(bw_home):
     assert _sent(send) == [("text", "PR #12 mesclado")]
 
 
-@pytest.mark.parametrize("modulo", [None, "raise RuntimeError('quebrado')\n",
-                                    "async def entregar_cron(*a, **k):\n    raise RuntimeError('x')\n"],
-                         ids=["missing", "import-error", "entregar-raises"])
-@pytest.mark.parametrize("texto", ["card", "atualizacao"])
-async def test_cron_send_without_a_working_bw_plano_goes_out_as_text(bw_home, modulo, texto):
+_SEM_BW_PLANO = pytest.mark.parametrize("modulo", [
+    "", "raise RuntimeError('quebrado')\n", "async def entregar_cron(*a, **k):\n    raise RuntimeError('x')\n"],
+    ids=["missing", "import-error", "entregar-raises"])
+_TEXTOS = pytest.mark.parametrize("texto, esperado", [
+    (_CRON_TEXT, f"PR #12 mesclado em MercadoBIM360/bw-agente\n\n{_AVISO}"),
+    (_CRON_ATUALIZACAO, "PR #12 mesclado em MercadoBIM360/bw-agente\n"),
+], ids=["card", "atualizacao"])
+
+
+def _bw_plano_como(bw_home, modulo: str) -> None:
+    """The installed bw_plano.py: "stub" keeps the contract stand-in, "" removes the file, anything else
+    replaces it with that source."""
     path = bw_home / "scripts" / "bw_plano.py"
-    if modulo is None:
-        path.unlink()
-    else:
-        path.write_text(modulo)
+    {"stub": lambda: None, "": path.unlink}.get(modulo, lambda: path.write_text(modulo))()
+
+
+@_SEM_BW_PLANO
+@_TEXTOS
+async def test_cron_send_without_a_working_bw_plano_goes_out_as_text(bw_home, modulo, texto, esperado):
+    _bw_plano_como(bw_home, modulo)
     adapter, send = _sending_adapter()
-    assert (await adapter.send(_CHAT, _CRON_TEXT if texto == "card" else _CRON_ATUALIZACAO,
-                               metadata={"job_id": "job-avisos"})).success
-    sent = _sent(send)
-    assert [kind for kind, _ in sent] == ["text"]
-    assert "PR #12 mesclado" in sent[0][1] and "BW-CARD" not in sent[0][1] and "atualizacao" not in sent[0][1]
-    assert texto != "card" or _AVISO in sent[0][1]
+    assert (await adapter.send(_CHAT, texto, metadata={"job_id": "job-avisos"})).success
+    assert _sent(send) == [("text", esperado)]
+
+
+@pytest.mark.parametrize("modulo", ["stub", "", "raise RuntimeError('quebrado')\n",
+                                    "async def entregar_cron(*a, **k):\n    raise RuntimeError('x')\n"],
+                         ids=["bw_plano", "missing", "import-error", "entregar-raises"])
+@pytest.mark.parametrize("texto", [_ATUALIZACAO, f"{_ATUALIZACAO}\n\n{_ATUALIZACAO}"], ids=["um", "dois"])
+async def test_cron_text_with_only_update_markers_sends_nothing_to_the_group(bw_home, modulo, texto):
+    _bw_plano_como(bw_home, modulo)
+    adapter, send = _sending_adapter()
+    assert (await adapter.send(_CHAT, texto, metadata={"job_id": "job-avisos"})).success
+    send.assert_not_awaited()
 
 
 # ── the standalone (text-only) send ────────────────────────────────────────────────────────────
@@ -343,15 +393,12 @@ class _Session:
         return _Resp({"access_token": "tok"} if len(self.posted) == 1 else {"id": "m-1"})
 
 
-@pytest.mark.parametrize("modulo", ["stub", None, "raise RuntimeError('quebrado')\n"],
+@pytest.mark.parametrize("modulo", ["stub", "", "raise RuntimeError('quebrado')\n"],
                          ids=["bw_plano", "missing", "import-error"])
-@pytest.mark.parametrize("texto", ["card", "atualizacao"])
-async def test_standalone_send_drops_the_marker(bw_home, monkeypatch, modulo, texto):
-    path = bw_home / "scripts" / "bw_plano.py"
-    if modulo is None:
-        path.unlink()
-    elif modulo != "stub":
-        path.write_text(modulo)
+@pytest.mark.parametrize("texto, esperado", [(_CRON_TEXT, _AVISO), (_CRON_ATUALIZACAO, "PR #12 mesclado")],
+                         ids=["card", "atualizacao"])
+async def test_standalone_send_drops_the_marker(bw_home, monkeypatch, modulo, texto, esperado):
+    _bw_plano_como(bw_home, modulo)
     for name, value in (("TEAMS_CLIENT_ID", "c"), ("TEAMS_CLIENT_SECRET", "s"), ("TEAMS_TENANT_ID", "t")):
         monkeypatch.setenv(name, value)
     monkeypatch.delenv("TEAMS_SERVICE_URL", raising=False)
@@ -359,9 +406,7 @@ async def test_standalone_send_drops_the_marker(bw_home, monkeypatch, modulo, te
     import sys
     monkeypatch.setitem(sys.modules, "aiohttp", SimpleNamespace(
         ClientSession=lambda **_kw: session, ClientTimeout=lambda total=None: None))
-    result = await _teams._standalone_send(PlatformConfig(enabled=True, extra={}), _CHAT,
-                                           _CRON_TEXT if texto == "card" else _CRON_ATUALIZACAO)
+    result = await _teams._standalone_send(PlatformConfig(enabled=True, extra={}), _CHAT, texto)
     assert result["success"]
     text = session.posted[1]["json"]["text"]
-    assert "PR #12 mesclado" in text and "BW-CARD" not in text and "atualizacao" not in text
-    assert texto != "card" or _AVISO in text
+    assert "PR #12 mesclado" in text and esperado in text and "BW-CARD" not in text and "atualizacao" not in text
